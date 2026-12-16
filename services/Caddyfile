@@ -14,31 +14,15 @@
 	}
 }
 
-# One Gemini app at https://<domain>/<prefix>/mcp, served by <upstream> whose BASE_URL is
-# https://<domain>/<prefix> (prefix = "<app>"). The gateway expects its routes with the prefix stripped,
-# but the OAuth discovery documents live under the host root:
-#   RFC 9728  /.well-known/oauth-protected-resource/<name>/mcp  -> passed through as-is
-#   RFC 8414  /.well-known/oauth-authorization-server/<name>    -> rewritten to the gateway's root doc
+# One Gemini app per subdomain: https://<app_domain>/mcp -> <upstream>:8000 whose BASE_URL is
+# https://<app_domain>. Each app owns its own root /.well-known/* and /auth/callback.
 # Caddy auto-flushes text/event-stream (Streamable HTTP), so no flush_interval is needed.
-(mcp_app) {
-	handle /.well-known/oauth-protected-resource/{args[0]}/* {
-		reverse_proxy {args[1]}
-	}
-	handle /.well-known/oauth-authorization-server/{args[0]} {
-		rewrite * /.well-known/oauth-authorization-server
-		reverse_proxy {args[1]}
-	}
-	handle_path /{args[0]}/* {
+(mcp_host) {
+	{args[0]} {
+		import common
 		reverse_proxy {args[1]}
 	}
 }
 
-{$MCP_DOMAIN} {
-	import common
-	import mcp_app sandbox gw-sandbox:8000
-
-	# Anything else on the MCP subdomain.
-	handle {
-		respond 404
-	}
-}
+import mcp_host {$SANDBOX_DOMAIN} gw-sandbox:8000
+import mcp_host {$MAIL_DOMAIN} gw-mail:8000

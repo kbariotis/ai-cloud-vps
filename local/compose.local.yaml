@@ -7,12 +7,18 @@ services:
     ports: !override
       - "127.0.0.1:8443:8443"
     environment:
-      MCP_DOMAIN: localhost:8443
+      SANDBOX_DOMAIN: sandbox.localhost:8443
+      MAIL_DOMAIN: mail.localhost:8443
 
   gw-sandbox:
     env_file: !override
       - ../local/.env
       - ../local/.env.sandbox
+
+  gw-mail:
+    env_file: !override
+      - ../local/.env
+      - ../local/.env.mail
 
   openshell-setup:
     env_file: !override

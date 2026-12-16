@@ -14,7 +14,7 @@ WORKDIR /app
 COPY --chmod=0444 requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY --chmod=0444 gateway.py sandbox_tools.py openshell_common.py openshell_setup.py ./
+COPY --chmod=0444 gateway.py sandbox_tools.py mail_tools.py openshell_common.py openshell_setup.py ./
 COPY --chmod=0555 apps/ ./apps/
 COPY --chmod=0555 openshell/ ./openshell/
 RUN chmod 0444 apps/*.json openshell/*.yaml

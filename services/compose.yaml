@@ -42,7 +42,8 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      MCP_DOMAIN: ${MCP_DOMAIN:?MCP_DOMAIN is required}
+      SANDBOX_DOMAIN: ${SANDBOX_DOMAIN:?SANDBOX_DOMAIN is required}
+      MAIL_DOMAIN: ${MAIL_DOMAIN:?MAIL_DOMAIN is required}
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
@@ -52,15 +53,17 @@ services:
     depends_on:
       gw-sandbox:
         condition: service_healthy
+      gw-mail:
+        condition: service_healthy
 
-  # https://<MCP_DOMAIN>/sandbox/mcp — OpenShell sandboxes as MCP tools.
+  # https://<SANDBOX_DOMAIN>/mcp — OpenShell sandboxes as MCP tools.
   # Holds the OpenShell client cert, never the GitHub PAT.
   gw-sandbox:
     <<: *gateway
     env_file: [.env, .env.sandbox]
     environment:
       GATEWAY_APP: sandbox
-      BASE_URL: https://${MCP_DOMAIN}/sandbox
+      BASE_URL: https://${SANDBOX_DOMAIN}
       OPENSHELL_ENDPOINT: openshell-gateway:8080
       OPENSHELL_TLS_DIR: /openshell-client
       SANDBOX_IMAGE: mcp-sandbox:local
@@ -73,6 +76,17 @@ services:
         condition: service_completed_successfully
       sandbox-image:
         condition: service_completed_successfully
+
+  # https://<MAIL_DOMAIN>/mcp — Purelymail IMAP (read + save draft, no SMTP).
+  gw-mail:
+    <<: *gateway
+    env_file: [.env, .env.mail]
+    environment:
+      GATEWAY_APP: mail
+      BASE_URL: https://${MAIL_DOMAIN}
+    volumes:
+      - gw_mail_data:/data
+    networks: [edge]
 
   # ---- OpenShell (sandbox control plane) ----------------------------------------------
 
@@ -182,4 +196,5 @@ volumes:
   caddy_data: {}
   caddy_config: {}
   gw_sandbox_data: {}
+  gw_mail_data: {}
   openshell_client: {}

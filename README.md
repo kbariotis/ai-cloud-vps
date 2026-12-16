@@ -3,7 +3,7 @@
 A single Hetzner VM that gives gemini.google.com code sandboxes over MCP. The sandboxes can test code and push branches and PRs to the GitHub repos you allow.
 
 ```
-Gemini app "sandbox" ─OAuth─▶ https://<mcp_domain>/sandbox/mcp ─▶ gw-sandbox ─mTLS─▶ OpenShell gateway ─▶ sandboxes
+Gemini app "sandbox" ─OAuth─▶ https://<sandbox_domain>/mcp ─▶ gw-sandbox ─mTLS─▶ OpenShell gateway ─▶ sandboxes
                       └─ Google login, your email only                                  (Docker, Landlock, seccomp,
                                                                                          default-deny egress proxy)
 Public: 80/443 only (Caddy). SSH: closed at the Hetzner firewall; opened to your current /32
@@ -61,14 +61,14 @@ make tools && make deps
    set -a; source deploy.env; set +a; make deploy
    ```
    `make deploy` opens port 22 to your current IPv4 `/32` via the Hetzner API, runs `ansible-playbook site.yml`, and closes port 22 again (even if Ansible fails). Use `make deploy-stack` to redeploy only the Compose stack.
-3. **Connect Gemini:** Go to `gemini.google.com` → Settings → Connected Apps → Custom apps → *Add a custom app*, enter `https://<mcp_domain>/sandbox/mcp` (leave *Advanced settings* empty—Gemini registers via DCR/PKCE), sign in with Google, and verify with `whoami` and a test PR push. If Gemini rejects the redirect URI, run `make logs` to inspect the `client registration refused` entry.
+3. **Connect Gemini:** Go to `gemini.google.com` → Settings → Connected Apps → Custom apps → *Add a custom app*, enter `https://<sandbox_domain>/mcp` (or `https://<mail_domain>/mcp`) (leave *Advanced settings* empty—Gemini registers via DCR/PKCE), sign in with Google, and verify with `whoami` and a test PR push. If Gemini rejects the redirect URI, run `make logs` to inspect the `client registration refused` entry.
 
 ## Local testing
 
 | Command | What it proves |
 |---|---|
 | `make check` | `tofu fmt`/`validate`, 3 offline plan tests (mocked provider: firewall surface, scoped just-in-time SSH, world-open SSH rejected), Ansible syntax, Python syntax |
-| `make local-up` | Full stack, including a real OpenShell gateway, at `https://localhost:8443/sandbox/mcp` (Caddy internal CA, dummy Google creds, fake PAT) |
+| `make local-up` | Full stack, including a real OpenShell gateway, at `https://sandbox.localhost:8443/mcp` (Caddy internal CA, dummy Google creds, fake PAT) |
 | `make local-smoke` | The OAuth discovery chain a spec-compliant client follows (14 checks): 401 + resource metadata, path-inserted AS metadata, PKCE, DCR, the redirect allowlist, authorize → consent, forged token rejected |
 | `make local-test` | Gateway tests inside the hardened image: single-user enforcement, app selection, config attack inputs, a real `uvx` stdio backend, and sandbox adapter safety against a fake OpenShell (ownership, sizes, argv-only paths, TTL reap, limit, repo-scoped policy) |
 | `make local-sandbox-e2e` | The sandbox MCP tools against real OpenShell (16 checks): create; write, pip install and run; git clone; token is only a placeholder; egress blocked; non-PR writes denied; PR creation on an allowlisted repo passes policy; foreign/bad names rejected; delete |

@@ -135,7 +135,7 @@ def _str_map(raw: Any, field: str, server: str) -> dict[str, str]:
     return {k: expand_env_refs(v) for k, v in raw.items()}
 
 
-KNOWN_BUILTINS = frozenset({"sandbox"})
+KNOWN_BUILTINS = frozenset({"sandbox", "mail"})
 
 
 def load_builtins(path: Path) -> list[str]:
@@ -277,6 +277,10 @@ def build_server() -> FastMCP:
             from sandbox_tools import build_sandbox_server  # needs the OpenShell SDK
 
             mcp.mount(build_sandbox_server(), namespace="sandbox")
+        elif builtin == "mail":
+            from mail_tools import build_mail_server
+
+            mcp.mount(build_mail_server(), namespace="mail")
         log.info("mounted builtin %s", builtin)
 
     return mcp

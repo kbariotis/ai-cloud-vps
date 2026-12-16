@@ -12,6 +12,8 @@
         google_oauth_client_secret: "{{ lookup('ansible.builtin.env', 'MCP_GOOGLE_OAUTH_CLIENT_SECRET') }}"
         gateway_jwt_signing_key: "{{ lookup('ansible.builtin.env', 'MCP_GATEWAY_JWT_SIGNING_KEY') }}"
         github_pat: "{{ lookup('ansible.builtin.env', 'MCP_GITHUB_PAT') }}" # optional: "" = no GitHub access
+        mail_address: "{{ lookup('ansible.builtin.env', 'MCP_PURELYMAIL_ADDRESS') }}"
+        mail_password: "{{ lookup('ansible.builtin.env', 'MCP_PURELYMAIL_PASSWORD') }}"
       no_log: true
       tags: [always]
 
@@ -21,13 +23,16 @@
           - google_oauth_client_id | length > 0
           - google_oauth_client_secret | length > 0
           - gateway_jwt_signing_key | length >= 32
+          - mail_address | length > 0
+          - mail_password | length > 0
           # A sourced deploy.env with op:// references would otherwise deploy the reference text
           - >-
-            [google_oauth_client_id, google_oauth_client_secret, gateway_jwt_signing_key, github_pat]
+            [google_oauth_client_id, google_oauth_client_secret, gateway_jwt_signing_key, github_pat, mail_address, mail_password]
             | select('match', 'op://') | list | length == 0
         fail_msg: >-
-          Export MCP_GOOGLE_OAUTH_CLIENT_ID, MCP_GOOGLE_OAUTH_CLIENT_SECRET and
-          MCP_GATEWAY_JWT_SIGNING_KEY (>= 32 chars); MCP_GITHUB_PAT is optional. op:// references
+          Export MCP_GOOGLE_OAUTH_CLIENT_ID, MCP_GOOGLE_OAUTH_CLIENT_SECRET,
+          MCP_GATEWAY_JWT_SIGNING_KEY (>= 32 chars), MCP_PURELYMAIL_ADDRESS and
+          MCP_PURELYMAIL_PASSWORD; MCP_GITHUB_PAT is optional. op:// references
           must be resolved with `op run --env-file=deploy.env -- ...`. See deploy.env.example.
         quiet: true
       tags: [always]
@@ -35,12 +40,13 @@
     - name: Personal settings are filled in (inventory/host_vars/mcp.yml)
       ansible.builtin.assert:
         that:
-          # Label-anchored: mcp.example.com is a placeholder, mcp.myexample.com is not
-          - mcp_domain is not search('(^|\.)example\.com$')
+          # Label-anchored: sandbox.example.com is a placeholder, sandbox.myexample.com is not
+          - sandbox_domain is not search('(^|\.)example\.com$')
+          - mail_domain is not search('(^|\.)example\.com$')
           - acme_email is not search('@example\.com$')
           - allowed_email is not search('@example\.com$')
         fail_msg: >-
-          Set mcp_domain, acme_email and allowed_email in ansible/inventory/host_vars/mcp.yml
+          Set sandbox_domain, mail_domain, acme_email and allowed_email in ansible/inventory/host_vars/mcp.yml
           (copy mcp.yml.example); placeholders would deploy a gateway nobody can log in to.
         quiet: true
       tags: [always]

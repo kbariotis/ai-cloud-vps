@@ -87,6 +87,9 @@ def test_app_selection() -> None:
     with patch.dict(os.environ, {"GATEWAY_APP": "sandbox"}), patch.object(gateway, "APPS_DIR", Path(__file__).with_name("apps")):
         app, path = gateway.app_servers_file()
         assert app == "sandbox" and gateway.load_servers(path) == {} and gateway.load_builtins(path) == ["sandbox"]
+    with patch.dict(os.environ, {"GATEWAY_APP": "mail"}), patch.object(gateway, "APPS_DIR", Path(__file__).with_name("apps")):
+        app, path = gateway.app_servers_file()
+        assert app == "mail" and gateway.load_servers(path) == {} and gateway.load_builtins(path) == ["mail"]
     for bad in [{"builtins": "sandbox"}, {"builtins": ["shell"]}, {"builtins": [1]}]:
         p = Path(tempfile.mkstemp(suffix=".json")[1]); p.write_text(json.dumps(bad))
         try:
@@ -411,6 +414,142 @@ def test_sandbox_backend_safety() -> None:
     print("PASS  sandbox backend safety (ownership, names, sizes, timeout clamp, argv paths, TTL reap, limit)")
 
 
+def test_mail_config_and_validation() -> None:
+    import mail_tools as mt
+
+    bad_envs = [
+        {"MAIL_ADDRESS": "", "MAIL_PASSWORD": "pw"},
+        {"MAIL_ADDRESS": "not-an-email", "MAIL_PASSWORD": "pw"},
+        {"MAIL_ADDRESS": "a@b.com\r\nBcc: evil@c.com", "MAIL_PASSWORD": "pw"},
+        {"MAIL_ADDRESS": "a@b.com", "MAIL_PASSWORD": ""},
+        {"MAIL_ADDRESS": "a@b.com", "MAIL_PASSWORD": "pw", "MAIL_IMAP_PORT": "notanint"},
+        {"MAIL_ADDRESS": "a@b.com", "MAIL_PASSWORD": "pw", "MAIL_IMAP_PORT": "70000"},
+        {"MAIL_ADDRESS": "a@b.com", "MAIL_PASSWORD": "pw", "MAIL_DRAFTS_FOLDER": "Drafts\r\n"},
+    ]
+    for env in bad_envs:
+        with patch.dict(os.environ, env, clear=True):
+            try:
+                mt.MailSettings()
+            except mt.MailConfigError:
+                continue
+            raise AssertionError(f"mail config accepted bad env: {env}")
+
+    with patch.dict(os.environ, {"MAIL_ADDRESS": "me@domain.com", "MAIL_PASSWORD": "app-pw"}, clear=True):
+        s = mt.MailSettings()
+        assert s.imap_host == "imap.purelymail.com" and s.imap_port == 993 and s.drafts_folder == "Drafts"
+    print("PASS  mail config validation")
+
+
+async def test_mail_backend_and_tools() -> None:
+    from email.message import EmailMessage
+
+    import mail_tools as mt
+    from fastmcp.exceptions import ToolError
+
+    sample = EmailMessage()
+    sample["From"] = "Alice <alice@example.com>"
+    sample["To"] = "me@domain.com"
+    sample["Subject"] = "Quarterly report"
+    sample["Date"] = "Wed, 16 Dec 2026 10:00:00 +0000"
+    sample["Message-ID"] = "<msg-1@example.com>"
+    sample.set_content("Hello world\n" + ("x" * 100))
+    sample.add_attachment(b"%PDF-1.4", maintype="application", subtype="pdf", filename="report.pdf")
+    raw_sample = sample.as_bytes()
+
+    class FakeIMAP:
+        def __init__(self) -> None:
+            self.calls: list[tuple[Any, ...]] = []
+
+        def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
+            self.calls.append(("login", user))
+            return "OK", [b"Logged in"]
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "BYE", [b"Logged out"]
+
+        def list(self) -> tuple[str, list[bytes]]:
+            return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\Drafts) "/" "Drafts"']
+
+        def select(self, folder: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+            self.calls.append(("select", folder, readonly))
+            if "missing" in folder:
+                return "NO", [b"not found"]
+            return "OK", [b"2"]
+
+        def uid(self, cmd: str, *args: Any) -> tuple[str, list[Any]]:
+            self.calls.append(("uid", cmd, *args))
+            if cmd == "SEARCH":
+                return "OK", [b"10 20"]
+            if cmd == "FETCH":
+                spec = args[1]
+                if "HEADER.FIELDS" in spec:
+                    hdr = (
+                        b"From: Alice <alice@example.com>\r\n"
+                        b"To: me@domain.com\r\n"
+                        b"Subject: Quarterly report\r\n"
+                        b"Message-ID: <msg-1@example.com>\r\n\r\n"
+                    )
+                    return "OK", [(b"1 (UID 20 FLAGS (\\Seen))", hdr), (b"2 (UID 10 FLAGS ())", hdr)]
+                return "OK", [(b"1 (UID 20 FLAGS ())", raw_sample)]
+            raise AssertionError(f"unexpected uid cmd {cmd}")
+
+        def append(self, folder: str, flags: str, date_time: str, message: bytes) -> tuple[str, list[bytes]]:
+            self.calls.append(("append", folder, flags, message))
+            return "OK", [b"APPENDUID 1 99"]
+
+    fake_imap = FakeIMAP()
+    with patch.dict(os.environ, {"MAIL_ADDRESS": "me@domain.com", "MAIL_PASSWORD": "app-pw"}, clear=True):
+        settings = mt.MailSettings()
+    backend = mt.ImapBackend(settings)
+
+    def fake_connect(*_args: Any, **_kwargs: Any) -> FakeIMAP:
+        return fake_imap
+
+    with patch.object(mt.imaplib, "IMAP4_SSL", side_effect=fake_connect):
+        folders = backend.list_folders()
+        assert [f["name"] for f in folders] == ["INBOX", "Drafts"]
+
+        listed = backend.list_messages("INBOX", 10, 0)
+        assert listed["total"] == 2 and [m["uid"] for m in listed["messages"]] == [20, 10]
+
+        searched = backend.search_messages("INBOX", "report", "", "", True, "2026-12-01", 10)
+        assert searched["total"] == 2
+        assert ("uid", "SEARCH", "CHARSET", "UTF-8", "UNSEEN", "SINCE", "01-Dec-2026", "TEXT", '"report"') in fake_imap.calls
+
+        msg = backend.read_message(20, "INBOX", mark_seen=False)
+        assert msg["subject"] == "Quarterly report" and msg["body_format"] == "plain"
+        assert "Hello world" in msg["body"]
+        assert msg["attachments"] == [{"filename": "report.pdf", "content_type": "application/pdf", "size_bytes": 8}]
+        assert ("select", '"INBOX"', True) in fake_imap.calls
+
+        draft = backend.save_draft("bob@example.com", "Re: Hi", "Draft body", "", "<msg-1@example.com>", "")
+        assert draft["saved"] is True and draft["from"] == "me@domain.com" and draft["folder"] == "Drafts"
+        append_call = [c for c in fake_imap.calls if c[0] == "append"][-1]
+        assert append_call[1] == '"Drafts"' and append_call[2] == r"(\Draft \Seen)"
+        assert b"From: me@domain.com" in append_call[3] and b"To: bob@example.com" in append_call[3]
+
+        for fn, args in [
+            (backend.search_messages, ("INBOX", "", "", "", False, "", 10)),
+            (backend.search_messages, ("INBOX", "hi", "", "", False, "bad-date", 10)),
+            (backend.read_message, (0, "INBOX", False)),
+            (backend.save_draft, ("bob@example.com\r\nBcc: evil@x.com", "Subj", "Body", "", "", "")),
+            (backend.save_draft, ("bob@example.com", "Subj", "x" * (mt.MAX_DRAFT_BYTES + 1), "", "", "")),
+        ]:
+            try:
+                fn(*args)
+            except ToolError:
+                continue
+            raise AssertionError(f"mail validation did not reject {fn.__name__}{args}")
+
+        srv = mt.build_mail_server(backend=backend)
+        async with Client(srv) as client:
+            tools = {t.name: t for t in await client.list_tools()}
+        assert set(tools) == {"list_folders", "list_messages", "search_messages", "read_message", "save_draft"}
+        assert tools["list_messages"].annotations.readOnlyHint is True
+        assert tools["save_draft"].annotations.readOnlyHint is False
+    print("PASS  mail backend & tools (folders, list, search, read, save_draft, validation)")
+
+
 if __name__ == "__main__":
     test_config_rejections()
     test_insecure_redirect_pattern_rejected()
@@ -423,4 +562,6 @@ if __name__ == "__main__":
     test_sandbox_backend_safety()
     asyncio.run(test_sandbox_error_messages())
     asyncio.run(test_tool_metadata())
+    test_mail_config_and_validation()
+    asyncio.run(test_mail_backend_and_tools())
     print("ALL GATEWAY TESTS PASSED")

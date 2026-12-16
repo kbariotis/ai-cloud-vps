@@ -4,9 +4,10 @@ admin_user: ops
 # Placeholders only. Real values go in ansible/inventory/host_vars/mcp.yml (gitignored,
 # the repo is public); the deploy refuses to run while these example.com values are in effect.
 
-# The MCP subdomain. Create A/AAAA for it at your current DNS provider (tofu output dns_records);
-# nothing else in your domain changes. Apps: https://<mcp_domain>/<app>/mcp (one Gemini app each).
-mcp_domain: mcp.example.com
+# App subdomains. Create A/AAAA for each at your current DNS provider (tofu output dns_records);
+# nothing else in your domain changes. Apps: https://<app_domain>/mcp (one Gemini app each).
+sandbox_domain: sandbox.example.com
+mail_domain: mail.example.com
 
 # Let's Encrypt account email (Caddy). Used for the ACME account, not for anything public.
 acme_email: you@example.com
@@ -32,6 +33,13 @@ mcp_apps:
       SANDBOX_TTL_HOURS: "24"
       SANDBOX_CPU: "1"
       SANDBOX_MEMORY: "1536Mi"
+  - name: mail
+    env:
+      MAIL_ADDRESS: "{{ mail_address }}"
+      MAIL_PASSWORD: "{{ mail_password }}"
+      MAIL_IMAP_HOST: "imap.purelymail.com"
+      MAIL_IMAP_PORT: "993"
+      MAIL_DRAFTS_FOLDER: "Drafts"
 
 # OAuth clients may only register redirect URIs matching these (FastMCP wildcard syntax).
 # Exactly what gemini.google.com custom connectors register (observed 2026-11-24 via

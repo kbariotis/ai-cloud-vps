@@ -1,6 +1,6 @@
 # Gateway apps
 
-Each `<name>.json` is one Gemini custom app, served at `https://<mcp_domain>/<name>/mcp`
+Each `<name>.json` is one Gemini custom app, served at `https://<app_domain>/mcp`
 by its own gateway container (`GATEWAY_APP=<name>`). Apps share the Google login but
 nothing else: each has its own signing key, OAuth storage volume and env file.
 
@@ -27,6 +27,6 @@ Tools are prefixed with their namespace (`sandbox_create`, `github_...`).
 Adding an app `foo`:
 1. `apps/foo.json`
 2. a `gw-foo` service in `services/compose.yaml` (copy `gw-sandbox`, minus the OpenShell bits it doesn't need)
-3. `import mcp_app foo gw-foo:8000` in `services/Caddyfile`
-4. an entry in `mcp_apps` in `ansible/group_vars/all.yml` (its `env`, plus any secrets)
-5. a Google OAuth redirect URI `https://<mcp_domain>/foo/auth/callback` (no DNS change)
+3. `import mcp_host {$FOO_DOMAIN} gw-foo:8000` in `services/Caddyfile`
+4. an entry in `mcp_apps` in `ansible/group_vars/all.yml` (its `env`, plus any secrets) and `<foo>_domain`
+5. a Google OAuth redirect URI `https://<foo_domain>/auth/callback` (plus `A`/`AAAA` DNS record)

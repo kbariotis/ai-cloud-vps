@@ -46,7 +46,7 @@ ssh-close: require-hcloud ## Close SSH again
 
 # Deploy secrets come from the environment (see deploy.env.example). Checked before SSH is
 # opened, so a missing value never leaves port 22 open for nothing.
-REQUIRED_SECRETS := MCP_GOOGLE_OAUTH_CLIENT_ID MCP_GOOGLE_OAUTH_CLIENT_SECRET MCP_GATEWAY_JWT_SIGNING_KEY
+REQUIRED_SECRETS := MCP_GOOGLE_OAUTH_CLIENT_ID MCP_GOOGLE_OAUTH_CLIENT_SECRET MCP_GATEWAY_JWT_SIGNING_KEY MCP_PURELYMAIL_ADDRESS MCP_PURELYMAIL_PASSWORD
 require-secrets:
 	@for v in $(REQUIRED_SECRETS); do \
 	  val="$${!v:-}"; \
@@ -81,10 +81,11 @@ check: ## Static checks + offline plan tests
 
 LOCAL_COMPOSE := docker compose -f services/compose.yaml -f local/compose.local.yaml --env-file local/.env
 
-local-up: ## Run the stack locally at https://localhost:8443/sandbox/mcp
+local-up: ## Run the stack locally at https://sandbox.localhost:8443/mcp
 	@test -f local/.env || cp local/.env.example local/.env
 	@grep -q '^OPENSHELL_DATA_DIR=' local/.env || echo "OPENSHELL_DATA_DIR=$(PWD)/local/.tmp/openshell-data" >> local/.env
 	@test -f local/.env.sandbox || printf 'GATEWAY_JWT_SIGNING_KEY=%s\nSANDBOX_PUSH_REPOS=octocat/Hello-World\nSANDBOX_ATTACH_GITHUB=true\n' "$$(openssl rand -hex 32)" > local/.env.sandbox
+	@test -f local/.env.mail || printf 'GATEWAY_JWT_SIGNING_KEY=%s\nMAIL_ADDRESS=test@example.com\nMAIL_PASSWORD=dummy-app-password\n' "$$(openssl rand -hex 32)" > local/.env.mail
 	@# Well-formed FAKE token: exercises the provider path; GitHub rejects it.
 	@test -f local/.env.openshell-setup || printf 'GITHUB_TOKEN=github_pat_11FAKEFAKEFAKE0%s\n' "$$(openssl rand -hex 36)" > local/.env.openshell-setup
 	$(LOCAL_COMPOSE) up -d --build --wait
@@ -101,7 +102,7 @@ local-test: ## Gateway unit/integration tests inside the hardened image
 
 local-smoke: ## OAuth/MCP smoke test against the local stack
 	@docker cp mcp-caddy-1:/data/caddy/pki/authorities/local/root.crt local/.tmp-caddy-root.crt
-	local/smoke.sh https://localhost:8443/sandbox local/.tmp-caddy-root.crt; rc=$$?; rm -f local/.tmp-caddy-root.crt; exit $$rc
+	local/smoke.sh https://sandbox.localhost:8443 local/.tmp-caddy-root.crt; rc=$$?; rm -f local/.tmp-caddy-root.crt; exit $$rc
 
 local-down: ## Stop the local stack
 	$(LOCAL_COMPOSE) down

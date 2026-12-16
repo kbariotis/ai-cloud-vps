@@ -22,6 +22,8 @@ export MCP_GOOGLE_OAUTH_CLIENT_SECRET=dummy-secret
 signing_key=$(openssl rand -hex 32)  # assigned first: `export X=$(...)` would hide a failure from set -e
 export MCP_GATEWAY_JWT_SIGNING_KEY=$signing_key
 export MCP_GITHUB_PAT=github_pat_11HARNESSFAKE0harnessfakeharnessfakeharnessfakeharnessfakeharnessfake
+export MCP_PURELYMAIL_ADDRESS=test@example.com
+export MCP_PURELYMAIL_PASSWORD=dummy-app-password
 
 # Fresh target
 docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -47,7 +49,7 @@ rm -f "$TMP/known_hosts"
 
 run_play() {
   (cd ansible && ANSIBLE_HOST_KEY_CHECKING=False \
-    ansible-playbook -i "../$TMP/hosts.yml" site.yml -e mcp_domain=localhost \
+    ansible-playbook -i "../$TMP/hosts.yml" site.yml -e sandbox_domain=sandbox.localhost -e mail_domain=mail.localhost \
     -e acme_email=dev@harness.invalid -e allowed_email=you@harness.invalid \
     -e '{"sandbox_push_repos": ["octocat/Hello-World"]}' "$@")
 }
