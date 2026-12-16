@@ -42,32 +42,26 @@ Everything else is blocked: other hosts, `curl` to the registries, and writes to
 
 **Fixed by config, not by Gemini.** The agent decides what runs inside a sandbox. Image, credentials, network policy and limits come only from deploy-time config. MCP calls can't change them.
 
-## First deploy
+## Deploy
+
+Assumes `deploy.env`, `infra/terraform.tfvars`, `ansible/inventory/hosts.yml`, and `ansible/inventory/host_vars/mcp.yml` are already configured (copy from the `.example` templates if setting up a fresh checkout), along with your Google OAuth client, GitHub PAT, and DNS `A`/`AAAA` records pointing to the server.
 
 ```bash
 make tools && make deps
-ssh-keygen -t ed25519 -f ~/.ssh/mcp_vps -C mcp-vps   # dedicated admin key (tfvars + inventory point here)
 ```
 
-1. **Google OAuth app.** In Google Cloud console, create an OAuth client of type *Web application* with redirect URI `https://<mcp_domain>/sandbox/auth/callback`.
-   - Set the consent screen to *External / Testing* and add only your own account as a test user. That is a second layer of single-user enforcement.
-   - Testing mode is fine long-term. Google only expires refresh tokens after 7 days for apps that request more than openid/email/profile, and the gateway requests only those.
-2. **GitHub PAT.** Create a fine-grained PAT scoped to the repos you'll list in `sandbox_push_repos`, with **Contents: read/write** and **Pull requests: read/write** only (no Workflows, no Administration).
-   - Turn on **branch protection for `main`** in those repos, so sandbox work always lands through a PR you merge.
-3. **Secrets.** Ansible reads them from the environment as `MCP_GOOGLE_OAUTH_CLIENT_ID`, `MCP_GOOGLE_OAUTH_CLIENT_SECRET`, `MCP_GATEWAY_JWT_SIGNING_KEY` (`openssl rand -hex 32`) and optionally `MCP_GITHUB_PAT`. `make deploy` refuses to start (before opening SSH) if a required one is missing.
-   - Recommended: store them in a 1Password item, `cp deploy.env.example deploy.env` (gitignored, holds only `op://` references), and run `op run --env-file=deploy.env -- make deploy`.
-   - In CI: set the same names as CI secrets.
-4. **Infra.** `cp infra/terraform.tfvars.example infra/terraform.tfvars`, export `HCLOUD_TOKEN`, then run `make infra-init infra-plan infra-apply`. That creates the server and the firewall, with SSH closed.
-5. **DNS (at your current provider).** Add `A` and `AAAA` records for the MCP subdomain (e.g. `mcp`) with the values from `tofu -chdir=infra output dns_records`. Wait until `dig +short mcp.<your-domain>` returns the server IP.
-   - Optional hardening: if your provider supports CAA, add `0 issue "letsencrypt.org"` and `0 issue "sectigo.com"` on the subdomain.
-6. **Ansible.** Copy `ansible/inventory/hosts.yml.example` to `hosts.yml` with `tofu -chdir=infra output -raw ipv4`. Keep `ansible_ssh_private_key_file`: ssh offers only that key (`IdentitiesOnly`). For a key held only in an agent (1Password, CI), set it to the `.pub` file. Load a passphrase-protected key into the agent first (`ssh-add --apple-use-keychain ~/.ssh/mcp_vps`), because Ansible can't prompt for the passphrase. Copy `ansible/inventory/host_vars/mcp.yml.example` to `mcp.yml` and set `mcp_domain: mcp.<your-domain>`, `allowed_email`, `acme_email` and `sandbox_push_repos`. Both files are gitignored, so your domain and emails stay out of the public repo, and the deploy refuses to run while `example.com` placeholders are left. Then run `make deploy`.
-   - The deploy opens 22 to your IP, converges, and closes 22.
-   - The first deploy pulls about 1.5 GB of images and builds the sandbox image, so allow a few minutes.
-7. **Verify push with the real PAT** (the local tests can only use a fake token). In Gemini, ask the sandbox to clone one of your repos, commit on a branch, push it, and open a PR.
-8. **Gemini.** Go to gemini.google.com → Settings → Connected Apps → Custom apps → *Add a custom app*. Enter `https://<mcp_domain>/sandbox/mcp`, approve the gateway's consent page, sign in with Google, then call `whoami`.
-   - Google's help page lists restrictions (personal account, 18+, US, English, history on), but custom connectors work from a personal account in Europe.
-   - Leave Gemini's *Advanced settings* (client ID/secret) empty. Gemini registers itself (DCR) as a public PKCE client, listing six redirect URIs on three Google hosts; `allowed_client_redirect_uris` allows exactly those.
-   - If Gemini says the redirect URL was rejected, run `make logs`. The gateway logs every refused registration with the URIs it asked for (`client registration refused`).
+1. **Provision / update infra** (if needed, with `HCLOUD_TOKEN` exported):
+   ```bash
+   make infra-init infra-plan infra-apply
+   ```
+2. **Converge the host and stack:**
+   ```bash
+   op run --env-file=deploy.env -- make deploy
+   # or with plain values in deploy.env:
+   set -a; source deploy.env; set +a; make deploy
+   ```
+   `make deploy` opens port 22 to your current IPv4 `/32` via the Hetzner API, runs `ansible-playbook site.yml`, and closes port 22 again (even if Ansible fails). Use `make deploy-stack` to redeploy only the Compose stack.
+3. **Connect Gemini:** Go to `gemini.google.com` → Settings → Connected Apps → Custom apps → *Add a custom app*, enter `https://<mcp_domain>/sandbox/mcp` (leave *Advanced settings* empty—Gemini registers via DCR/PKCE), sign in with Google, and verify with `whoami` and a test PR push. If Gemini rejects the redirect URI, run `make logs` to inspect the `client registration refused` entry.
 
 ## Local testing
 
@@ -80,7 +74,7 @@ ssh-keygen -t ed25519 -f ~/.ssh/mcp_vps -C mcp-vps   # dedicated admin key (tfva
 | `make local-sandbox-e2e` | The sandbox MCP tools against real OpenShell (16 checks): create; write, pip install and run; git clone; token is only a placeholder; egress blocked; non-PR writes denied; PR creation on an allowlisted repo passes policy; foreign/bad names rejected; delete |
 | `make local-ansible` | Converges `site.yml` twice against a systemd Ubuntu 24.04 container. It then asserts sshd, ufw, env-file perms, the stack and PAT scoping, and runs the sandbox e2e on the converged host |
 
-None of this exercises a real Google login, a real PAT push, or Gemini itself; that is steps 7–8 above.
+None of this exercises a real Google login, a real PAT push, or Gemini itself; verify those directly from Gemini after deploying.
 
 ## Apps and backends
 
@@ -117,15 +111,3 @@ Rules for backends:
   - sshd is key-only, with no root login, and only `ops` may log in. ufw rate-limits port 22.
 - **Prompt injection is the realistic threat.** A sandbox can push to your allowlisted repos, so anything the agent reads (issues, READMEs, web content) could steer what it pushes. Branch protection plus reviewing every PR is the control; the policy limits the blast radius to those repos.
 
-## Not done yet
-
-- [ ] **First real connect from Gemini.** Registration redirect URIs are confirmed (2026-11-24); the login and a `whoami` call still need confirming.
-- [ ] **Real-PAT push check** (deploy step 7). The local tests only prove the policy lets PR creation through and blocks other writes.
-- Note: OAuth client registrations persist on each app's `gw_<app>_data` volume, so restarts don't force a new login.
-- Note: sandboxes are disposable (24 h TTL). Push anything worth keeping.
-- [ ] Remote OpenTofu state (Hetzner Object Storage, S3 backend) once there's more than one machine.
-- [ ] Backups. Hetzner backups are off (`enable_backups = false`). Nothing on the box is irreplaceable: work lives in your repos, losing OAuth volumes costs one Gemini re-login, and certificates re-issue automatically.
-- [ ] Container image freshness. Unattended upgrades patch the host only. Rebuild/pull monthly with `docker compose build --pull && docker compose pull && docker compose up -d`. Bump OpenShell by changing all four pins together: the gateway image, the supervisor and sandbox images in `gateway.toml`, and `openshell` in `requirements.txt`.
-- [ ] Uptime/expiry alerting, e.g. an external check on `https://<mcp_domain>/sandbox/healthz`.
-- Note: the host reboots itself for kernel updates at 04:30 UTC; containers come back on their own.
-- Note: if the server is ever recreated, its IPs change; update the `A`/`AAAA` records at your registrar.
