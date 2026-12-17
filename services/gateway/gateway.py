@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import os
@@ -135,15 +136,19 @@ def _str_map(raw: Any, field: str, server: str) -> dict[str, str]:
     return {k: expand_env_refs(v) for k, v in raw.items()}
 
 
-KNOWN_BUILTINS = frozenset({"sandbox", "mail"})
-
-
 def load_builtins(path: Path) -> list[str]:
-    """Built-in tool sets an app enables, e.g. {"builtins": ["sandbox"]}."""
+    """Built-in tool sets an app enables, e.g. {"builtins": ["sandbox"]}.
+
+    Each entry maps by convention to `<name>_tools.py` alongside gateway.py
+    exposing `build_<name>_server()`.
+    """
     raw = json.loads(path.read_text()).get("builtins", [])
     if not isinstance(raw, list) or not all(isinstance(b, str) for b in raw):
         raise ConfigError("builtins must be a list of strings")
-    unknown = sorted(set(raw) - KNOWN_BUILTINS)
+    unknown = sorted(
+        b for b in set(raw)
+        if not SERVER_NAME_RE.fullmatch(b) or not Path(__file__).with_name(f"{b}_tools.py").is_file()
+    )
     if unknown:
         raise ConfigError(f"unknown builtins: {unknown}")
     return raw
@@ -273,14 +278,9 @@ def build_server() -> FastMCP:
         log.info("mounted backend %s (%s)", name, "remote" if "url" in cfg else "stdio")
 
     for builtin in load_builtins(servers_file):
-        if builtin == "sandbox":
-            from sandbox_tools import build_sandbox_server  # needs the OpenShell SDK
-
-            mcp.mount(build_sandbox_server(), namespace="sandbox")
-        elif builtin == "mail":
-            from mail_tools import build_mail_server
-
-            mcp.mount(build_mail_server(), namespace="mail")
+        mod = importlib.import_module(f"{builtin}_tools")
+        builder = getattr(mod, f"build_{builtin}_server")
+        mcp.mount(builder(), namespace=builtin)
         log.info("mounted builtin %s", builtin)
 
     return mcp
