@@ -38,6 +38,18 @@ _RO = _ACCESS["read-only"]
 REGISTRY_BINARIES = ["/usr/bin/python3", "/usr/bin/python3.12", "/usr/bin/node", "/usr/bin/npm"]
 REGISTRY_HOSTS = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
 
+# Web-flavor sandboxes get read-only HTTP (GET/HEAD/OPTIONS on 80/443) only to hosts named
+# at create time by the agent and shown on the approval card. Limits and shape rules keep
+# that input from becoming policy injection (OpenShell itself rejects bare "*"/"**" and TLD
+# wildcards; we mirror that here and block internal hostnames).
+MAX_WEB_HOSTS = 10
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_INTERNAL_SUFFIXES = (
+    "localhost", "local", "localdomain", "internal", "intranet", "lan", "home.arpa", "arpa",
+)
+# Processes allowed to use the web rule (curl is the point; python/node can make requests too).
+WEB_BINARIES = ["/usr/bin/curl", "/usr/bin/python3", "/usr/bin/python3.12", "/usr/bin/node"]
+
 
 class OpenShellConfigError(ValueError):
     pass
@@ -86,6 +98,53 @@ def parse_push_repos(raw: str) -> list[str]:
     return sorted(set(repos))
 
 
+def parse_web_hosts(raw: Any) -> list[str]:
+    """Validate hostnames/patterns requested for a web sandbox.
+
+    Accepts bare DNS names (no scheme, port, path or userinfo): an exact host with at
+    least two labels, `*.domain` (one subdomain level), or `**.domain` (any depth).
+    Wildcards must be the entire leading label, mirroring OpenShell's host wildcard
+    rules; IP literals, single-label names and local/internal suffixes are rejected.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise OpenShellConfigError("hosts: a list of 1-%d hostnames" % MAX_WEB_HOSTS)
+    if len(raw) > MAX_WEB_HOSTS:
+        raise OpenShellConfigError(f"hosts: at most {MAX_WEB_HOSTS} hostnames per sandbox")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise OpenShellConfigError("hosts: every entry must be a hostname string")
+        h = item.strip().lower()
+        if not h or len(h) > 253:
+            raise OpenShellConfigError(f"hosts: invalid hostname {item!r} (empty or too long)")
+        if "://" in h or any(c in h for c in "/:@?#[]") or any(c.isspace() for c in h):
+            raise OpenShellConfigError(
+                f"hosts: {item!r} must be a bare hostname (no scheme, port, path or userinfo)"
+            )
+        prefix = ""
+        if h.startswith("**.") or h.startswith("*."):
+            prefix, h = h[: h.index(".") + 1], h[h.index(".") + 1 :]
+        elif "*" in h:
+            raise OpenShellConfigError(
+                f"hosts: {item!r} may use '*' or '**' only as the whole leading label "
+                "(e.g. '*.example.com' or '**.example.com')"
+            )
+        labels = h.split(".")
+        if len(labels) < 2:
+            raise OpenShellConfigError(
+                f"hosts: {item!r} needs at least two labels (IP addresses and single-label names are not allowed)"
+            )
+        if all(label.isdigit() for label in labels):
+            raise OpenShellConfigError(f"hosts: {item!r} looks like an IP address; use a DNS hostname")
+        for label in labels:
+            if not _LABEL_RE.fullmatch(label):
+                raise OpenShellConfigError(f"hosts: invalid DNS label in {item!r}")
+        if any(h == s or h.endswith("." + s) for s in _INTERNAL_SUFFIXES):
+            raise OpenShellConfigError(f"hosts: {item!r} is a local/internal hostname; only public hosts are allowed")
+        out.append(prefix + h)
+    return sorted(set(out))
+
+
 def _endpoint(e: dict[str, Any]) -> dict[str, Any]:
     e = dict(e)
     if "access" in e:
@@ -122,12 +181,19 @@ def _repo_rules(repo: str) -> list[dict[str, Any]]:
     return git_paths
 
 
-def build_policy(push_repos: list[str]) -> sb.SandboxPolicy:
-    """Network policy for every sandbox.
+def build_policy(push_repos: list[str], web_hosts: list[str] | None = None) -> sb.SandboxPolicy:
+    """Network policy for a sandbox.
 
-    Default-deny. On top of the GitHub provider's read-only access:
-      - package registries, read-only, for python/node only
-      - per allowlisted repo: git push (git only) and opening/updating PRs via REST (gh only)
+    Default-deny. Both flavors allow package registries, read-only, for python/node only.
+
+    The default flavor (`web_hosts=None`) adds the GitHub provider's read-only access
+    (attached separately via the provider) plus, per allowlisted repo, git push (git
+    only) and opening/updating PRs via REST (gh only).
+
+    The web flavor (`web_hosts=[...]`, already validated by `parse_web_hosts`) instead adds
+    read-only REST access (GET/HEAD/OPTIONS) to those hosts, and gets **no** GitHub rules
+    and no GitHub provider: a sandbox that can reach arbitrary pages must not also hold a
+    clone of private repos. `push_repos` is ignored in this flavor.
     """
     policies: dict[str, Any] = {
         "package_registries": {
@@ -139,6 +205,17 @@ def build_policy(push_repos: list[str]) -> sb.SandboxPolicy:
             "binaries": [{"path": p} for p in REGISTRY_BINARIES],
         }
     }
+    if web_hosts is not None:
+        policies["web_read"] = {
+            "name": "web-read",
+            "endpoints": [
+                {"host": h, "port": p, "protocol": "rest", "access": _RO, "enforcement": _ENF}
+                for h in web_hosts
+                for p in (80, 443)
+            ],
+            "binaries": [{"path": p} for p in WEB_BINARIES],
+        }
+        return json_format.ParseDict({"version": 1, "network_policies": policies}, sb.SandboxPolicy())
     for i, repo in enumerate(push_repos):
         policies[f"repo_{i}_git"] = {
             "name": f"git-push-{i}",

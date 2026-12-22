@@ -218,6 +218,39 @@ def test_sandbox_config_and_policy() -> None:
         ("POST", "/repos/me/app/pulls"), ("PATCH", "/repos/me/app/pulls/*"), ("POST", "/repos/me/app/issues/*/comments")}
     assert set(oc.build_policy([]).network_policies) == {"package_registries"}  # no repos => no write rules
 
+    assert oc.parse_web_hosts([" Docs.Python.ORG ", "*.readthedocs.io", "**.example.com"]) == \
+        ["**.example.com", "*.readthedocs.io", "docs.python.org"]
+    for bad in [None, "docs.python.org", [], ["x" * 254],
+                ["https://docs.python.org"], ["docs.python.org:443"], ["docs.python.org/x"],
+                ["user@docs.python.org"], ["1.2.3.4"], ["127.1"], ["localhost"], ["openshell"],
+                ["foo.local"], ["host.docker.internal"], ["metadata.google.internal"],
+                ["*"], ["**"], ["*.*.example.com"], ["foo.*.example.com"], ["-bad.example.com"],
+                ["bad-.example.com"], ["a b.example.com"], ["a" * 64 + ".example.com"]]:
+        try:
+            oc.parse_web_hosts(bad)
+        except oc.OpenShellConfigError:
+            continue
+        raise AssertionError(f"web hosts accepted bad input: {bad!r}")
+    try:
+        oc.parse_web_hosts([f"h{i}.example.com" for i in range(oc.MAX_WEB_HOSTS + 1)])
+    except oc.OpenShellConfigError:
+        pass
+    else:
+        raise AssertionError("too many web hosts accepted")
+
+    from openshell._proto import sandbox_pb2 as sb
+
+    web = oc.build_policy(["me/app"], web_hosts=["docs.python.org", "*.example.com"])
+    assert set(web.network_policies) == {"package_registries", "web_read"}  # no repo rules even if passed
+    wp = web.network_policies["web_read"]
+    hosts = {e.host for e in wp.endpoints}
+    assert hosts == {"docs.python.org", "*.example.com"}, hosts
+    assert {e.port for e in wp.endpoints} == {80, 443} and {e.protocol for e in wp.endpoints} == {"rest"}
+    assert {e.access for e in wp.endpoints} == {sb.NETWORK_ACCESS_PRESET_READ_ONLY}
+    assert {e.enforcement for e in wp.endpoints} == {sb.NETWORK_ENFORCEMENT_MODE_ENFORCE}
+    assert {b.path for b in wp.binaries} == set(oc.WEB_BINARIES)
+    assert not ({"github.com", "api.github.com"} & hosts)
+
     prof = oc.load_github_profile()
     assert prof.id == "github" and {b.path for b in prof.binaries} == {"/usr/bin/gh", "/usr/bin/git"}
     print("PASS  sandbox config + policy (bad repos rejected; writes scoped to allowlisted repos; profile loads)")
@@ -346,9 +379,17 @@ async def test_tool_metadata() -> None:
         assert tools["exec"].annotations.destructive_hint is True and tools["exec"].annotations.open_world_hint is True
         assert tools["list"].annotations.read_only_hint is True and tools["read_file"].annotations.read_only_hint is True
         assert tools["delete"].annotations.destructive_hint is True
-        for name in ("exec", "write_file"):
+        assert tools["create"].title == "Create sandbox"
+        assert tools["create"].annotations.destructive_hint is False
+        # create_web is a capability grant: both flags put it in Gemini's confirmation-card group
+        assert tools["create_web"].title == "Create sandbox with web read access"
+        assert tools["create_web"].annotations.destructive_hint is True
+        assert tools["create_web"].annotations.open_world_hint is True
+        for name in ("exec", "write_file", "create_web"):
             schema = tools[name].input_schema
             assert "purpose" in schema["required"] and next(iter(schema["properties"])) == "purpose", schema
+        schema = tools["create_web"].input_schema
+        assert set(schema["required"]) == {"purpose", "hosts"} and "hosts" in schema["properties"], schema
 
         for bad in ["", "   ", "x" * (st.MAX_PURPOSE + 1)]:
             try:
@@ -359,7 +400,26 @@ async def test_tool_metadata() -> None:
                 raise AssertionError(f"purpose {bad[:10]!r} accepted")
         # Multi-line purposes are collapsed to one line, not rejected
         await c.call_tool("exec", {"purpose": "Run\ntests", "sandbox": "mine-1", "command": "true"})
-    print("PASS  tool metadata (titles, hints, required one-line purpose on exec/write_file)")
+
+        for bad in ["", "   ", "x" * (st.MAX_PURPOSE + 1)]:
+            try:
+                await c.call_tool("create_web", {"purpose": bad, "hosts": ["docs.python.org"]})
+            except ToolError as exc:
+                assert "purpose" in str(exc), str(exc)
+            else:
+                raise AssertionError(f"create_web purpose {bad[:10]!r} accepted")
+        try:
+            await c.call_tool("create_web", {"purpose": "x", "hosts": ["https://evil.example"]})
+        except ToolError as exc:
+            assert "bare hostname" in str(exc), str(exc)
+        else:
+            raise AssertionError("create_web accepted a non-bare host")
+        made = await c.call_tool("create_web", {"purpose": "Look up the asyncio docs", "hosts": ["docs.python.org"]})
+        sc = made.structured_content
+        if isinstance(sc, dict) and set(sc) == {"result"}:
+            sc = sc["result"]
+        assert sc["web_hosts"] == ["docs.python.org"] and sc["push_repos"] == [], made
+    print("PASS  tool metadata (titles, hints, required one-line purpose on exec/write_file/create_web; create_web gated)")
 
 
 def test_sandbox_backend_safety() -> None:
@@ -409,9 +469,21 @@ def test_sandbox_backend_safety() -> None:
     spec = [c for c in fake.calls if c[0] == "create"][-1][1]["spec"]
     assert list(spec.providers) == ["github"] and spec.template.image == "mcp-sandbox:test"
     assert "repo_0_git" in spec.policy.network_policies
+    assert created["web_hosts"] == [] and created["push_repos"] == ["me/app"]
     fake.refs[created["sandbox"]] = _Ref(created["sandbox"], ours)
     rejects(b.create, None, msg="sandbox limit reached")
-    print("PASS  sandbox backend safety (ownership, names, sizes, timeout clamp, argv paths, TTL reap, limit)")
+
+    # Web flavor: agent-listed hosts only, no GitHub provider, no push rules
+    b.delete("mine-1")
+    rejects(b.create, None, ["https://evil.example"], msg="bare hostname")
+    web = b.create("Web Box", ["docs.python.org", "*.readthedocs.io"])
+    wspec = [c for c in fake.calls if c[0] == "create"][-1][1]["spec"]
+    assert list(wspec.providers) == [] and wspec.template.image == "mcp-sandbox:test"
+    assert set(wspec.policy.network_policies) == {"package_registries", "web_read"}
+    whosts = {e.host for e in wspec.policy.network_policies["web_read"].endpoints}
+    assert whosts == {"docs.python.org", "*.readthedocs.io"}, whosts
+    assert web["web_hosts"] == ["*.readthedocs.io", "docs.python.org"] and web["push_repos"] == []  # sorted
+    print("PASS  sandbox backend safety (ownership, names, sizes, timeout clamp, argv paths, TTL reap, limit, web flavor)")
 
 
 def test_mail_config_and_validation() -> None:

@@ -1,7 +1,9 @@
 """MCP tools for OpenShell sandboxes (mounted by gateway.py for apps with "builtins": ["sandbox"]).
 
 The agent decides WHAT runs inside a sandbox; it never decides the sandbox's image,
-credentials or network policy. Those come only from deploy-time env:
+credentials or network policy. It picks between two flavors (`create`: GitHub +
+registries; `create_web`: registries + read-only HTTP to agent-listed hosts, reviewed
+on the approval card, never GitHub). Everything below comes only from deploy-time env:
 
   OPENSHELL_ENDPOINT, OPENSHELL_TLS_DIR   mTLS connection to the OpenShell gateway
   SANDBOX_IMAGE                           workload image (git, gh, python, node)
@@ -35,6 +37,7 @@ from openshell_common import (
     client_from_env,
     details_of,
     parse_push_repos,
+    parse_web_hosts,
     status_of,
 )
 
@@ -139,7 +142,14 @@ class SandboxBackend:
             log.info("reaped expired sandboxes: %s", reaped)
         return reaped
 
-    def create(self, name_hint: str | None) -> dict[str, Any]:
+    def create(self, name_hint: str | None, web_hosts: list[str] | None = None) -> dict[str, Any]:
+        web = web_hosts is not None
+        hosts: list[str] = []
+        if web:
+            try:
+                hosts = parse_web_hosts(web_hosts)
+            except OpenShellConfigError as exc:
+                raise ToolError(str(exc)) from None
         self._reap_expired()
         live = self._ours()
         if len(live) >= self.s.max_sandboxes:
@@ -150,9 +160,10 @@ class SandboxBackend:
         name = _slug(name_hint)
         resources = struct_pb2.Struct()
         resources.update({"limits": {"cpu": self.s.cpu, "memory": self.s.memory}})
+        github = [GITHUB_PROVIDER] if self.s.attach_github and not web else []
         spec = pb.SandboxSpec(
-            providers=[GITHUB_PROVIDER] if self.s.attach_github else [],
-            policy=self.s.policy,
+            providers=github,
+            policy=build_policy([], web_hosts=hosts) if web else self.s.policy,
             template=pb.SandboxTemplate(image=self.s.image, resources=resources),
         )
         labels = {OWNER_LABEL: OWNER_VALUE, CREATED_LABEL: str(int(time.time()))}
@@ -161,7 +172,8 @@ class SandboxBackend:
         return {
             "sandbox": name,
             "workdir": WORKDIR,
-            "push_repos": self.s.push_repos,
+            "push_repos": [] if web else self.s.push_repos,
+            "web_hosts": hosts,
             "expires_in_hours": round(self.s.ttl_seconds / 3600, 1),
         }
 
@@ -260,6 +272,37 @@ def build_sandbox_server(backend: SandboxBackend | None = None) -> FastMCP:
         ask the user for one. Sandboxes expire automatically. Returns the sandbox name.
         """
         return await call("create", name_hint)
+
+    # destructiveHint + openWorldHint is the pair Gemini uses to require a confirmation
+    # card; creating a network-capable sandbox is a capability grant, so it must be gated.
+    # `hosts` appears as an argument on that card for the human to review.
+    @mcp.tool(
+        title="Create sandbox with web read access",
+        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    )
+    async def create_web(purpose: str, hosts: list[str], name_hint: str | None = None) -> dict[str, Any]:
+        """Create an isolated Linux sandbox that can also read public web pages.
+
+        Same image, limits and package registries (PyPI, npm) as `create`, plus read-only
+        HTTP (GET/HEAD/OPTIONS on ports 80/443) to the `hosts` you list here. `hosts` is
+        shown on the approval card, so list only the sites the task needs (1-10 entries):
+        exact hostnames (e.g. "docs.python.org"), "*.domain" for one subdomain level, or
+        "**.domain" for any depth. Bare hostnames only (no scheme, port or path); no IP
+        addresses, single-label or local/internal names.
+
+        No GitHub access: no `git clone`, no `gh`, no token. Use `create` when the sandbox
+        needs a GitHub repo.
+
+        `purpose` is shown to the human approving this call: one plain sentence saying what
+        the sandbox is for (e.g. "Read the asyncio docs to fix the parser").
+        """
+        why = checked_purpose(purpose)
+        try:
+            clean = parse_web_hosts(hosts)
+        except OpenShellConfigError as exc:
+            raise ToolError(str(exc)) from None
+        log.info("create_web (%s) hosts=%s: %s", name_hint or "box", clean, why)
+        return await call("create", name_hint, clean)
 
     @mcp.tool(title="List sandboxes", annotations={"readOnlyHint": True, "openWorldHint": False})
     async def list() -> list[dict[str, Any]]:  # noqa: A001 - tool name

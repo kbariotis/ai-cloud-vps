@@ -23,24 +23,30 @@ Reading GitHub from Gemini is covered by Gemini's own read-only GitHub connector
 
 ## Sandboxes
 
-**Tools** in the `sandbox` app: `sandbox_create`, `sandbox_list`, `sandbox_exec` (bash), `sandbox_write_file`, `sandbox_read_file`, `sandbox_delete`.
+**Tools** in the `sandbox` app: `sandbox_create`, `sandbox_create_web`, `sandbox_list`, `sandbox_exec` (bash), `sandbox_write_file`, `sandbox_read_file`, `sandbox_delete`.
 
 **Workload image** (`services/sandbox-image`): Ubuntu 24.04 with git, gh, python3, venv/pip, node/npm and build-essential. Commands run as the unprivileged `ubuntu` user. Limits: 1 CPU and 1.5 GiB per sandbox, at most 2 sandboxes, each deleted automatically after 24 h. Sized for a CAX11 (4 GB): the stack itself peaks around 330 MiB. For heavy builds, raise `SANDBOX_MEMORY` and lower `SANDBOX_MAX` so their product stays under about 3 GiB, or upsize `server_type`.
 
-**Network** is default-deny. A sandbox can reach only:
+**Network** is default-deny. There are two sandbox flavors:
+
+| Sandbox | What it can reach |
+|---|---|
+| `sandbox_create` | GitHub read-only (`git`, `gh`), push + PRs on `sandbox_push_repos`, PyPI/npm |
+| `sandbox_create_web` (takes a `purpose` and `hosts`, confirmation card) | PyPI/npm, plus read-only HTTP (`curl`, `python3`, `node`) to the hosts it listed — **no GitHub, no token** |
 
 | What | Who (process) | Access |
 |---|---|---|
-| GitHub (`github.com`, `api.github.com`) | `git`, `gh` | Read-only: clone, fetch, REST/GraphQL reads |
-| Repos in `sandbox_push_repos` | `git` | Push (`git-receive-pack`) |
-| Repos in `sandbox_push_repos` | `gh` | Create/update PRs, comment |
-| PyPI, npm registry | `python3`, `node` | Read-only |
+| GitHub (`github.com`, `api.github.com`) | `git`, `gh` | Read-only: clone, fetch, REST/GraphQL reads (default sandbox only) |
+| Repos in `sandbox_push_repos` | `git` | Push (`git-receive-pack`) (default sandbox only) |
+| Repos in `sandbox_push_repos` | `gh` | Create/update PRs, comment (default sandbox only) |
+| PyPI, npm registry | `python3`, `node`, `npm` | Read-only (both) |
+| Hosts listed in `sandbox_create_web(hosts=[...])` | `curl`, `python3`, `node` | Read-only `GET`/`HEAD`/`OPTIONS` on 80/443 (web sandbox only) |
 
-Everything else is blocked: other hosts, `curl` to the registries, and writes to other repos or non-PR writes.
+Everything else is blocked: other hosts, `curl` to the registries, writes to other repos or non-PR writes, and any non-read method on the web tier. There is no static host allowlist to maintain: the agent proposes 1-10 hosts per web sandbox and they appear as tool arguments on the approval card. The gateway validates them (bare DNS names only; exact host, `*.domain` or `**.domain`; two or more labels; no IP literals, wildcards elsewhere, or local/internal suffixes) and builds that sandbox's policy from the reviewed list only. Web read access is still an egress channel (a GET query string can carry data), which is why web sandboxes get no GitHub access. Keep `sandbox_create_web` on "Always ask" in Gemini: if its per-tool permission is set to "Allow", Gemini runs new host lists without showing the card.
 
 **The GitHub PAT never enters a sandbox.** Sandboxes see an opaque placeholder in `GITHUB_TOKEN`/`GH_TOKEN`. OpenShell's proxy swaps in the real token only for the GitHub endpoints and processes above. The PAT only exists in `.env.openshell-setup`, which is read by a one-shot setup job that registers it with OpenShell. The internet-facing `gw-sandbox` never holds it.
 
-**Fixed by config, not by Gemini.** The agent decides what runs inside a sandbox. Image, credentials, network policy and limits come only from deploy-time config. MCP calls can't change them.
+**Fixed by config, not by Gemini.** The agent decides what runs inside a sandbox and chooses between two flavors (`create` / `create_web`). For `create_web` it also proposes the host list, which the gateway validates and shows on the approval card. Image, credentials, limits and the GitHub/registry rules come only from deploy-time config. MCP calls can't change them, and a web sandbox's hosts can't exceed the approved list.
 
 ## Deploy
 
@@ -70,8 +76,8 @@ make tools && make deps
 | `make check` | `tofu fmt`/`validate`, 3 offline plan tests (mocked provider: firewall surface, scoped just-in-time SSH, world-open SSH rejected), Ansible syntax, Python syntax |
 | `make local-up` | Full stack, including a real OpenShell gateway, at `https://sandbox.localhost:8443/mcp` (Caddy internal CA, dummy Google creds, fake PAT) |
 | `make local-smoke` | The OAuth discovery chain a spec-compliant client follows (14 checks): 401 + resource metadata, path-inserted AS metadata, PKCE, DCR, the redirect allowlist, authorize → consent, forged token rejected |
-| `make local-test` | Gateway tests inside the hardened image: single-user enforcement, app selection, config attack inputs, a real `uvx` stdio backend, and sandbox adapter safety against a fake OpenShell (ownership, sizes, argv-only paths, TTL reap, limit, repo-scoped policy) |
-| `make local-sandbox-e2e` | The sandbox MCP tools against real OpenShell (16 checks): create; write, pip install and run; git clone; token is only a placeholder; egress blocked; non-PR writes denied; PR creation on an allowlisted repo passes policy; foreign/bad names rejected; delete |
+| `make local-test` | Gateway tests inside the hardened image: single-user enforcement, app selection, config attack inputs, a real `uvx` stdio backend, and sandbox adapter safety against a fake OpenShell (ownership, sizes, argv-only paths, TTL reap, limit, repo-scoped policy, web flavor with no GitHub) |
+| `make local-sandbox-e2e` | The sandbox MCP tools against real OpenShell (26 checks): create; write, pip install and run; git clone; token is only a placeholder; egress blocked; non-PR writes denied; PR creation on an allowlisted repo passes policy; foreign/bad names rejected; create_web reads docs hosts and blocks other hosts/POST/GitHub; delete |
 | `make local-ansible` | Converges `site.yml` twice against a systemd Ubuntu 24.04 container. It then asserts sshd, ufw, env-file perms, the stack and PAT scoping, and runs the sandbox e2e on the converged host |
 
 None of this exercises a real Google login, a real PAT push, or Gemini itself; verify those directly from Gemini after deploying.
@@ -109,5 +115,5 @@ Rules for backends:
 - **Admin access without a VPN.** Port 22 is closed at the Hetzner firewall at rest.
   - `make ssh-open`/`deploy` add one rule for your current IPv4 `/32` through the Hetzner API, and `make ssh-close` removes it. `deploy` closes it even if Ansible fails.
   - sshd is key-only, with no root login, and only `ops` may log in. ufw rate-limits port 22.
-- **Prompt injection is the realistic threat.** A sandbox can push to your allowlisted repos, so anything the agent reads (issues, READMEs, web content) could steer what it pushes. Branch protection plus reviewing every PR is the control; the policy limits the blast radius to those repos.
+- **Prompt injection is the realistic threat.** A sandbox can push to your allowlisted repos, so anything the agent reads (issues, READMEs, web content) could steer what it pushes. Branch protection plus reviewing every PR is the control; the policy limits the blast radius to those repos. Web sandboxes can read untrusted pages but hold no GitHub access or token, so they can't read or push your private repos.
 

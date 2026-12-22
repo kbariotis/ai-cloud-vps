@@ -31,7 +31,8 @@ def data(res):
 async def main() -> None:
     async with Client(build_sandbox_server()) as c:
         names = {t.name for t in await c.list_tools()}
-        check("tools exposed", {"create", "list", "exec", "write_file", "read_file", "delete"} <= names, str(names))
+        check("tools exposed", {"create", "create_web", "list", "exec", "write_file", "read_file", "delete"} <= names,
+              str(names))
 
         # Long, Gemini-style hint: OpenShell caps names at 19 chars (a 25-char name failed live)
         box = data(await c.call_tool("create", {"name_hint": "e2e my-website.example feature"}))
@@ -79,6 +80,31 @@ async def main() -> None:
                   "policy_denied" not in r["stdout"] and ("401" in r["stdout"] or "Bad credentials" in r["stdout"]), str(r))
             r = await run(f"gh api -X POST /repos/{repo}/issues -f title=t 2>&1 | head -c 300")
             check(f"non-PR write on allowlisted {repo} still denied", "policy_denied" in r["stdout"], str(r))
+
+        # Web flavor: read-only to the hosts the agent listed, default-deny elsewhere, no GitHub
+        wbox = data(await c.call_tool("create_web", {
+            "purpose": "e2e web check", "hosts": ["docs.python.org"], "name_hint": "e2e web"}))
+        wsb = wbox["sandbox"]
+        check("create_web", wbox.get("web_hosts") == ["docs.python.org"] and wbox.get("push_repos") == [],
+              str(wbox))
+
+        async def wrun(cmd: str, **kw):
+            return data(await c.call_tool("exec", {"purpose": "e2e check", "sandbox": wsb, "command": cmd, **kw}))
+
+        r = await wrun("curl -sS -m 15 -o /dev/null -w '%{http_code}' https://docs.python.org/3/; echo", timeout_seconds=60)
+        check("web sandbox reads an allowed docs host", "200" in r["stdout"], str(r))
+
+        r = await wrun("curl -sS -m 8 -o /dev/null -w '%{http_code}' https://example.com; echo")
+        check("web sandbox still blocks other hosts", "000" in r["stdout"], str(r))
+
+        r = await wrun("curl -sS -m 10 -X POST https://docs.python.org/3/ 2>&1 | head -c 300")
+        check("web sandbox blocks writes (POST)", "policy_denied" in r["stdout"], str(r))
+
+        r = await wrun("curl -sS -m 8 -o /dev/null -w '%{http_code}' https://github.com; echo")
+        check("web sandbox has no GitHub access", "000" in r["stdout"], str(r))
+
+        d = data(await c.call_tool("delete", {"sandbox": wsb}))
+        check("delete web sandbox", d.get("deleted") == wsb, str(d))
 
         lst = data(await c.call_tool("list", {}))
         check("list shows the sandbox", any(x["sandbox"] == sb for x in lst), str(lst))
